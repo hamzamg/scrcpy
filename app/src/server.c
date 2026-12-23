@@ -7,9 +7,6 @@
 #include <string.h>
 #include <sys/types.h>
 
-#include <libavutil/mem.h>
-#include <libavutil/sha.h>
-
 #include "adb/adb.h"
 #include "util/env.h"
 #include "util/file.h"
@@ -21,12 +18,7 @@
 #define SC_SERVER_FILENAME "scrcpy-server"
 
 #define SC_SERVER_PATH_DEFAULT PREFIX "/share/scrcpy/" SC_SERVER_FILENAME
-
-// The device path is derived from a SHA-256 prefix of the local server file.
-// A cached file with the same name and size is safe to reuse without pushing.
-#define SC_SERVER_HASH_HEX_LEN 16
-#define SC_DEVICE_SERVER_PATH_PREFIX "/data/local/tmp/scrcpy-server-"
-#define SC_DEVICE_SERVER_PATH_SUFFIX ".jar"
+#define SC_DEVICE_SERVER_PATH "/data/local/tmp/scrcpy-server.jar"
 
 #define SC_ADB_PORT_DEFAULT 5555
 #define SC_SOCKET_NAME_PREFIX "scrcpy_"
@@ -62,70 +54,7 @@ get_server_path(void) {
 }
 
 static bool
-get_server_identity(const char *path, char hash[SC_SERVER_HASH_HEX_LEN + 1],
-                    uint64_t *size) {
-    FILE *file = fopen(path, "rb");
-    if (!file) {
-        LOGE("Could not open server file '%s'", path);
-        return false;
-    }
-
-    struct AVSHA *sha = av_sha_alloc();
-    if (!sha) {
-        LOG_OOM();
-        fclose(file);
-        return false;
-    }
-    if (av_sha_init(sha, 256) < 0) {
-        LOGE("Could not initialize SHA-256");
-        av_free(sha);
-        fclose(file);
-        return false;
-    }
-
-    uint8_t buf[8192];
-    uint64_t total = 0;
-    size_t r;
-    while ((r = fread(buf, 1, sizeof(buf), file)) > 0) {
-        av_sha_update(sha, buf, r);
-        total += r;
-    }
-    bool ok = !ferror(file);
-    fclose(file);
-
-    uint8_t digest[32];
-    if (ok) {
-        av_sha_final(sha, digest);
-    }
-    av_free(sha);
-
-    if (!ok) {
-        LOGE("Could not read server file '%s'", path);
-        return false;
-    }
-
-    static const char hex[] = "0123456789abcdef";
-    for (unsigned i = 0; i < SC_SERVER_HASH_HEX_LEN / 2; ++i) {
-        hash[2 * i] = hex[digest[i] >> 4];
-        hash[2 * i + 1] = hex[digest[i] & 0x0f];
-    }
-    hash[SC_SERVER_HASH_HEX_LEN] = '\0';
-    *size = total;
-    return true;
-}
-
-static char *
-make_device_server_path(const char *hash) {
-    char *path = NULL;
-    int r = asprintf(&path,
-                     SC_DEVICE_SERVER_PATH_PREFIX "%s"
-                     SC_DEVICE_SERVER_PATH_SUFFIX,
-                     hash);
-    return r == -1 ? NULL : path;
-}
-
-static bool
-push_server(struct sc_server *server, const char *serial) {
+push_server(struct sc_intr *intr, const char *serial) {
     char *server_path = get_server_path();
     if (!server_path) {
         return false;
@@ -135,31 +64,7 @@ push_server(struct sc_server *server, const char *serial) {
         free(server_path);
         return false;
     }
-
-    char hash[SC_SERVER_HASH_HEX_LEN + 1];
-    uint64_t local_size;
-    if (!get_server_identity(server_path, hash, &local_size)) {
-        free(server_path);
-        return false;
-    }
-
-    char *device_path = make_device_server_path(hash);
-    if (!device_path) {
-        LOG_OOM();
-        free(server_path);
-        return false;
-    }
-    server->device_server_path = device_path;
-
-    uint64_t device_size;
-    if (sc_adb_file_size(&server->intr, serial, device_path, &device_size, 0)
-            && device_size == local_size) {
-        LOGI("Server cached on device (sha256:%s), skipping adb push", hash);
-        free(server_path);
-        return true;
-    }
-
-    bool ok = sc_adb_push(&server->intr, serial, server_path, device_path, 0);
+    bool ok = sc_adb_push(intr, serial, server_path, SC_DEVICE_SERVER_PATH, 0);
     free(server_path);
     return ok;
 }
@@ -314,17 +219,7 @@ execute_server(struct sc_server *server,
     cmd[count++] = "-s";
     cmd[count++] = serial;
     cmd[count++] = "shell";
-
-    const char *device_server_path = server->device_server_path;
-    assert(device_server_path);
-    char classpath[128];
-    int r = snprintf(classpath, sizeof(classpath), "CLASSPATH=%s",
-                     device_server_path);
-    if (r < 0 || (size_t) r >= sizeof(classpath)) {
-        LOGE("Device server path is too long");
-        return SC_PROCESS_NONE;
-    }
-    cmd[count++] = classpath;
+    cmd[count++] = "CLASSPATH=" SC_DEVICE_SERVER_PATH;
     cmd[count++] = "app_process";
 
 #ifdef SERVER_DEBUGGER
@@ -542,6 +437,9 @@ execute_server(struct sc_server *server,
     if (!params->vd_system_decorations) {
         ADD_PARAM("vd_system_decorations=false");
     }
+    if (params->vd_desktop_mode) {
+        ADD_PARAM("vd_desktop_mode=true");
+    }
     if (params->vd_name) {
         VALIDATE_STRING(params->vd_name);
         ADD_PARAM("vd_name=%s", params->vd_name);
@@ -682,7 +580,6 @@ sc_server_init(struct sc_server *server, const struct sc_server_params *params,
 
     server->serial = NULL;
     server->device_socket_name = NULL;
-    server->device_server_path = NULL;
     server->stopped = false;
 
     server->video_socket = SC_SOCKET_NONE;
@@ -770,10 +667,8 @@ sc_server_connect_to(struct sc_server *server, struct sc_server_info *info) {
             tunnel_port = tunnel->local_port;
         }
 
-        // Keep the same 10s total fallback budget, but poll twice as often so
-        // a server that starts quickly is detected up to 50ms earlier.
-        unsigned attempts = 200;
-        sc_tick delay = SC_TICK_FROM_MS(50);
+        unsigned attempts = 100;
+        sc_tick delay = SC_TICK_FROM_MS(100);
         sc_socket first_socket = connect_to_server(server, attempts, delay,
                                                    tunnel_host, tunnel_port);
         if (first_socket == SC_SOCKET_NONE) {
@@ -1164,7 +1059,7 @@ run_server(void *data) {
     assert(serial);
     LOGD("Device serial: %s", serial);
 
-    ok = push_server(server, serial);
+    ok = push_server(&server->intr, serial);
     if (!ok) {
         goto error_connection_failed;
     }
@@ -1335,7 +1230,6 @@ sc_server_destroy(struct sc_server *server) {
 
     free(server->serial);
     free(server->device_socket_name);
-    free(server->device_server_path);
     sc_intr_destroy(&server->intr);
     sc_cond_destroy(&server->cond_stopped);
     sc_mutex_destroy(&server->mutex);

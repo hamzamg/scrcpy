@@ -1,7 +1,6 @@
 #include "adb.h"
 
 #include <assert.h>
-#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -339,55 +338,6 @@ sc_adb_push(struct sc_intr *intr, const char *serial, const char *local,
     sc_pid pid = sc_adb_execute(argv, flags);
 
     return process_check_success_intr(intr, pid, "adb push", flags);
-}
-
-bool
-sc_adb_file_size(struct sc_intr *intr, const char *serial, const char *remote,
-                 uint64_t *size, unsigned flags) {
-    assert(serial);
-    assert(remote);
-    assert(size);
-    (void) flags;
-
-    // Keep stdout: the file size is read from it. Silence stderr and errors
-    // because a missing file is an expected cache miss.
-    unsigned check_flags = SC_ADB_NO_STDERR | SC_ADB_NO_LOGERR;
-    const char *const argv[] =
-        SC_ADB_COMMAND("-s", serial, "shell", "wc", "-c", remote);
-
-    sc_pipe pout;
-    sc_pid pid = sc_adb_execute_p(argv, check_flags, &pout);
-    if (pid == SC_PROCESS_NONE) {
-        return false;
-    }
-
-    char buf[128];
-    ssize_t r = sc_pipe_read_all_intr(intr, pid, pout, buf, sizeof(buf) - 1);
-    sc_pipe_close(pout);
-
-    bool ok = process_check_success_intr(intr, pid, "adb shell wc -c",
-                                         check_flags);
-    if (!ok || r <= 0) {
-        return false;
-    }
-
-    buf[r] = '\0';
-    char *endptr;
-    errno = 0;
-    unsigned long long value = strtoull(buf, &endptr, 10);
-    if (errno || endptr == buf) {
-        return false;
-    }
-    while (*endptr == ' ' || *endptr == '\t' || *endptr == '\r'
-           || *endptr == '\n') {
-        ++endptr;
-    }
-    if (*endptr) {
-        return false;
-    }
-
-    *size = (uint64_t) value;
-    return true;
 }
 
 bool
