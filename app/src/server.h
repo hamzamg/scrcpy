@@ -85,7 +85,6 @@ struct sc_server {
     struct sc_server_params params;
     char *serial;
     char *device_socket_name;
-    char *device_server_path;
 
     sc_thread thread;
     struct sc_server_info info; // initialized once connected

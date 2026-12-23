@@ -66,14 +66,6 @@ bool
 sc_adb_push(struct sc_intr *intr, const char *serial, const char *local,
             const char *remote, unsigned flags);
 
-/**
- * Retrieve the size in bytes of a file on the device via `adb shell wc -c`.
- * Return false when the file does not exist or the command fails.
- */
-bool
-sc_adb_file_size(struct sc_intr *intr, const char *serial, const char *remote,
-                 uint64_t *size, unsigned flags);
-
 bool
 sc_adb_install(struct sc_intr *intr, const char *serial, const char *local,
                unsigned flags);
